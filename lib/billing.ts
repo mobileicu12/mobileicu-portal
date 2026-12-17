@@ -293,7 +293,9 @@ export async function createTradeCheckout(
     note: opts.note || undefined,
     tags: ["portal-billing", "storefront-trade", "seg:online"],
     metafields: mfs,
-    reserveInventoryUntil: reserveUntil(), // unpaid trade order still holds its stock
+    // No stock hold here on purpose: this order is placed by the customer, not
+    // staff, so a hold would let anyone with a trade login lock up stock with an
+    // unpaid order. Staff editing/saving the order in the portal adds the hold.
   };
   const res = await adminGraphQL<{
     draftOrderCreate: { draftOrder: { id: string; name: string; totalPrice: string } | null; userErrors: { field: string[]; message: string }[] };
