@@ -113,6 +113,30 @@ function lineItemInput(l: BillLine) {
   }
   return li;
 }
+// ---- Stock hold for unpaid / part-paid bills ----
+// A Shopify draft order does NOT touch stock until it is completed (paid). The shop
+// wants stock to drop the moment a bill is raised, paid or not: 655 on hand, bill 10,
+// Available shows 645. Shopify's `reserveInventoryUntil` does exactly that — it moves
+// the quantity from "available" to "reserved" — and on completion the reservation
+// becomes the order's real deduction. We hold it for years so an unpaid bill never
+// quietly gives its stock back.
+function reserveUntil(): string {
+  const d = new Date();
+  d.setFullYear(d.getFullYear() + 5);
+  return d.toISOString();
+}
+
+// Hold (or release) the stock on an open draft. Best-effort: a failed hold must
+// never block or undo the bill itself.
+export async function setStockHold(id: string, hold: boolean): Promise<void> {
+  await adminGraphQL(
+    `mutation($id: ID!, $input: DraftOrderInput!) {
+      draftOrderUpdate(id: $id, input: $input) { userErrors { field message } }
+    }`,
+    { id: toGid(id), input: { reserveInventoryUntil: hold ? reserveUntil() : null } },
+  ).catch(() => { /* best-effort */ });
+}
+
 export type CreateBillInput = {
   lines: BillLine[];
   vat: boolean;
@@ -175,6 +199,8 @@ export async function createBill(input: CreateBillInput): Promise<BillResult> {
   }
   if (input.payMethod?.trim()) mfs.push({ namespace: "portal", key: "pay_method", type: "single_line_text_field", value: input.payMethod.trim().slice(0, 40) });
   draftInput.metafields = mfs;
+  // Unpaid / part-paid bill: take the stock off "Available" now, not when paid.
+  if (!input.complete) draftInput.reserveInventoryUntil = reserveUntil();
   const dType = input.discountType ?? "PERCENTAGE";
   const dValue = input.discountValue ?? input.discountPercent ?? 0;
   if (dValue > 0) {
@@ -267,6 +293,7 @@ export async function createTradeCheckout(
     note: opts.note || undefined,
     tags: ["portal-billing", "storefront-trade", "seg:online"],
     metafields: mfs,
+    reserveInventoryUntil: reserveUntil(), // unpaid trade order still holds its stock
   };
   const res = await adminGraphQL<{
     draftOrderCreate: { draftOrder: { id: string; name: string; totalPrice: string } | null; userErrors: { field: string[]; message: string }[] };
@@ -717,6 +744,9 @@ export async function updateInvoice(id: string, input: UpdateInvoiceInput): Prom
     lineItems: input.lines.map(lineItemInput),
     taxExempt: !input.vat,
     note: input.note ?? "",
+    // Re-assert the hold so changed quantities are held too (and older bills
+    // raised before holds existed pick one up when edited).
+    reserveInventoryUntil: reserveUntil(),
   };
   if (input.customerId?.trim()) patch.purchasingEntity = { customerId: input.customerId.trim() };
   else if (input.email?.trim()) patch.email = input.email.trim();
@@ -838,6 +868,9 @@ export async function voidInvoice(id: string): Promise<void> {
       }`,
       { orderId },
     ).catch(() => { /* best-effort */ });
+  } else {
+    // Unpaid bill: nothing was sold, so give the held stock back.
+    await setStockHold(gid, false);
   }
 
   const r = await adminGraphQL<{ tagsAdd: { userErrors: { message: string }[] } }>(
@@ -858,6 +891,8 @@ export async function softDeleteInvoice(id: string): Promise<void> {
     { id: toGid(id), tags: ["deleted"] },
   );
   if (r.tagsAdd.userErrors.length) throw new ShopifyError(r.tagsAdd.userErrors.map((e) => e.message).join("; "));
+  // A deleted bill shouldn't keep stock off the shelf. (No-op on a completed one.)
+  await setStockHold(id, false);
 }
 
 export async function restoreInvoice(id: string): Promise<void> {
@@ -866,6 +901,7 @@ export async function restoreInvoice(id: string): Promise<void> {
     { id: toGid(id), tags: ["deleted"] },
   );
   if (r.tagsRemove.userErrors.length) throw new ShopifyError(r.tagsRemove.userErrors.map((e) => e.message).join("; "));
+  await setStockHold(id, true); // back on the books → hold its stock again
 }
 
 // List invoices that were soft-deleted, so they can be reviewed and restored.
@@ -911,6 +947,7 @@ export async function duplicateInvoice(id: string): Promise<BillResult> {
   if (errs.length) throw new ShopifyError(errs.map((e) => e.message).join("; "));
   const d = res.draftOrderDuplicate.draftOrder;
   if (!d) throw new ShopifyError("Failed to duplicate invoice.");
+  await setStockHold(d.id, true);
   return { id: d.id, name: d.name, invoiceUrl: d.invoiceUrl, subtotal: d.subtotalPrice, tax: d.totalTax, total: d.totalPrice, completed: false };
 }
 

@@ -408,27 +408,48 @@ export async function getCustomer(id: string): Promise<CustomerDetail> {
   if (!c) throw new ShopifyError("Customer not found.");
 
   // Draft orders (our invoices) aren't a field on Customer — query them at the
-  // root, filtered to THIS customer only.
+  // root, filtered to THIS customer only, paging through all of them so
+  // customers with >100 invoices don't lose older bills and their payments.
   const numericId = id.split("/").pop() ?? id;
-  const dd = await adminGraphQL<{
-    draftOrders: {
-      edges: {
-        node: { id: string; name: string; status: string; totalPrice: string; createdAt: string; completedAt: string | null; invoiceUrl: string | null; payments: { value: string } | null; paidMethod: { value: string } | null; payMethod: { value: string } | null };
-      }[];
-    };
-  }>(
-    `query($q: String!) {
-      draftOrders(first: 100, reverse: true, query: $q) {
-        edges { node {
-          id name status totalPrice createdAt completedAt invoiceUrl
-          payments: metafield(namespace: "portal", key: "payments") { value }
-          paidMethod: metafield(namespace: "portal", key: "paid_method") { value }
-          payMethod: metafield(namespace: "portal", key: "pay_method") { value }
-        } }
-      }
-    }`,
-    { q: `customer_id:${numericId} AND -tag:voided AND -tag:deleted` },
-  );
+  type DraftOrderNode = {
+    id: string;
+    name: string;
+    status: string;
+    totalPrice: string;
+    createdAt: string;
+    completedAt: string | null;
+    invoiceUrl: string | null;
+    payments: { value: string } | null;
+    paidMethod: { value: string } | null;
+    payMethod: { value: string } | null;
+  };
+  const draftOrderNodes: DraftOrderNode[] = [];
+  let after: string | null = null;
+  const draftQuery = `customer_id:${numericId} AND -tag:voided AND -tag:deleted`;
+  for (let page = 0; page < 50; page++) {
+    const dd: {
+      draftOrders: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        edges: { node: DraftOrderNode }[];
+      };
+    } = await adminGraphQL(
+      `query($q: String!, $after: String) {
+        draftOrders(first: 100, reverse: true, query: $q, after: $after) {
+          pageInfo { hasNextPage endCursor }
+          edges { node {
+            id name status totalPrice createdAt completedAt invoiceUrl
+            payments: metafield(namespace: "portal", key: "payments") { value }
+            paidMethod: metafield(namespace: "portal", key: "paid_method") { value }
+            payMethod: metafield(namespace: "portal", key: "pay_method") { value }
+          } }
+        }
+      }`,
+      { q: draftQuery, after },
+    );
+    for (const e of dd.draftOrders.edges) draftOrderNodes.push(e.node);
+    if (!dd.draftOrders.pageInfo.hasNextPage) break;
+    after = dd.draftOrders.pageInfo.endCursor;
+  }
 
   let ledger: Ledger = { payments: [] };
   if (c.ledger?.value) {
@@ -460,16 +481,16 @@ export async function getCustomer(id: string): Promise<CustomerDetail> {
     updatedAt: c.updatedAt,
     lastOrderAt: c.lastOrder?.createdAt ?? null,
     ledger,
-    invoices: dd.draftOrders.edges.map((e) => {
-      const total = parseFloat(e.node.totalPrice) || 0;
+    invoices: draftOrderNodes.map((node) => {
+      const total = parseFloat(node.totalPrice) || 0;
       // Any partial payments recorded against the invoice (date/amount/method).
       let paymentEntries: Payment[] = [];
-      if (e.node.payments?.value) {
+      if (node.payments?.value) {
         try {
-          const arr = JSON.parse(e.node.payments.value);
+          const arr = JSON.parse(node.payments.value);
           if (Array.isArray(arr)) {
             paymentEntries = arr.map((p: { date?: string; amount?: number; method?: string; note?: string }) => ({
-              date: p.date || e.node.createdAt,
+              date: p.date || node.createdAt,
               amount: Number(p.amount) || 0,
               method: p.method || "cash",
               note: p.note || "",
@@ -480,7 +501,7 @@ export async function getCustomer(id: string): Promise<CustomerDetail> {
       // A COMPLETED draft order is a finished sale — paid in full (money taken at
       // the till / via the order). Otherwise use any partial payments recorded.
       let amountPaid = 0;
-      if (e.node.status === "COMPLETED") {
+      if (node.status === "COMPLETED") {
         amountPaid = total;
         // Show the settlement in payment history: keep any recorded partials and
         // add a synthetic record for the remainder taken at completion.
@@ -492,9 +513,9 @@ export async function getCustomer(id: string): Promise<CustomerDetail> {
           // from the cash and card views. The invoice list already dates and
           // labels this entry from paid_method — same rule here.
           paymentEntries = [...paymentEntries, {
-            date: e.node.completedAt || e.node.createdAt,
+            date: node.completedAt || node.createdAt,
             amount: Math.round((total - recorded) * 100) / 100,
-            method: e.node.paidMethod?.value || e.node.payMethod?.value || "paid",
+            method: node.paidMethod?.value || node.payMethod?.value || "paid",
             note: "Marked paid",
           }];
         }
@@ -503,12 +524,12 @@ export async function getCustomer(id: string): Promise<CustomerDetail> {
       }
       const balance = Math.max(0, total - amountPaid);
       return {
-        id: e.node.id,
-        name: e.node.name,
-        status: e.node.status,
-        total: e.node.totalPrice,
-        createdAt: e.node.createdAt,
-        invoiceUrl: e.node.invoiceUrl,
+        id: node.id,
+        name: node.name,
+        status: node.status,
+        total: node.totalPrice,
+        createdAt: node.createdAt,
+        invoiceUrl: node.invoiceUrl,
         amountPaid,
         balance,
         paymentEntries,
