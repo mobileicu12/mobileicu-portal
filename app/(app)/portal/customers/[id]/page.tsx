@@ -217,6 +217,7 @@ export default function CustomerDetailPage({ params }: { params: Promise<{ id: s
 
   function load() {
     setLoading(true);
+    setError("");
     fetch(`/api/customers/${id}`)
       .then((r) => r.json())
       .then((d) => {
@@ -229,7 +230,9 @@ export default function CustomerDetailPage({ params }: { params: Promise<{ id: s
   useEffect(load, [id]);
 
   if (loading) return <div className="px-8 py-7 text-sm text-neutral-400">Loading…</div>;
-  if (error) return <div className="px-8 py-7"><p className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-600">{error}</p></div>;
+  // Only a failed LOAD replaces the page. A failed action shows above the account,
+  // which stays usable — it used to lock staff out until they refreshed.
+  if (error && !c) return <div className="px-8 py-7"><p className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-600">{error}</p></div>;
   if (!c) return null;
 
   // The account totals, on the same basis as the PDF statement: everything
@@ -311,6 +314,7 @@ export default function CustomerDetailPage({ params }: { params: Promise<{ id: s
   return (
     <div className="px-8 py-7">
       <Link href="/portal/customers" className="text-sm text-neutral-500 hover:text-neutral-900">← Customers</Link>
+      {error && <p role="alert" className="mt-3 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-600">{error}</p>}
       <div className="mt-2 flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold text-neutral-900">{c.name || "(no name)"}</h1>

@@ -126,15 +126,26 @@ function reserveUntil(): string {
   return d.toISOString();
 }
 
-// Hold (or release) the stock on an open draft. Best-effort: a failed hold must
-// never block or undo the bill itself.
-export async function setStockHold(id: string, hold: boolean): Promise<void> {
-  await adminGraphQL(
-    `mutation($id: ID!, $input: DraftOrderInput!) {
-      draftOrderUpdate(id: $id, input: $input) { userErrors { field message } }
-    }`,
-    { id: toGid(id), input: { reserveInventoryUntil: hold ? reserveUntil() : null } },
-  ).catch(() => { /* best-effort */ });
+// Hold (or release) the stock on an open draft. Returns whether it took.
+//
+// ALWAYS its own request, after the bill is saved — never part of the create or
+// edit. Shopify can refuse a reservation (an item with no stock left, say), and a
+// refusal rejects the whole request: sent together, the bill itself was lost.
+export async function setStockHold(id: string, hold: boolean): Promise<boolean> {
+  try {
+    const r = await adminGraphQL<{ draftOrderUpdate: { userErrors: { message: string }[] } }>(
+      `mutation($id: ID!, $input: DraftOrderInput!) {
+        draftOrderUpdate(id: $id, input: $input) { userErrors { field message } }
+      }`,
+      { id: toGid(id), input: { reserveInventoryUntil: hold ? reserveUntil() : null } },
+    );
+    const errs = r.draftOrderUpdate.userErrors;
+    if (errs.length) console.warn(`[stock-hold] ${id}: ${errs.map((e) => e.message).join("; ")}`);
+    return errs.length === 0;
+  } catch (e) {
+    console.warn(`[stock-hold] ${id}: ${e instanceof Error ? e.message : "failed"}`);
+    return false;
+  }
 }
 
 export type CreateBillInput = {
@@ -174,6 +185,7 @@ export type BillResult = {
   tax: string;
   total: string;
   completed: boolean;
+  stockHeld?: boolean; // open bills only: false = saved, but Shopify refused the stock hold
 };
 
 export async function createBill(input: CreateBillInput): Promise<BillResult> {
@@ -199,8 +211,6 @@ export async function createBill(input: CreateBillInput): Promise<BillResult> {
   }
   if (input.payMethod?.trim()) mfs.push({ namespace: "portal", key: "pay_method", type: "single_line_text_field", value: input.payMethod.trim().slice(0, 40) });
   draftInput.metafields = mfs;
-  // Unpaid / part-paid bill: take the stock off "Available" now, not when paid.
-  if (!input.complete) draftInput.reserveInventoryUntil = reserveUntil();
   const dType = input.discountType ?? "PERCENTAGE";
   const dValue = input.discountValue ?? input.discountPercent ?? 0;
   if (dValue > 0) {
@@ -256,6 +266,9 @@ export async function createBill(input: CreateBillInput): Promise<BillResult> {
     await fulfillOrder(done.draftOrderComplete.draftOrder?.order?.id ?? null);
   }
 
+  // Unpaid / part-paid bill: take the stock off "Available" now, not when paid.
+  const stockHeld = completed ? undefined : await setStockHold(draft.id, true);
+
   return {
     id: draft.id,
     name: draft.name,
@@ -265,6 +278,7 @@ export async function createBill(input: CreateBillInput): Promise<BillResult> {
     tax: draft.totalTax,
     total: draft.totalPrice,
     completed,
+    stockHeld,
   };
 }
 
@@ -746,9 +760,9 @@ export async function updateInvoice(id: string, input: UpdateInvoiceInput): Prom
     lineItems: input.lines.map(lineItemInput),
     taxExempt: !input.vat,
     note: input.note ?? "",
-    // Re-assert the hold so changed quantities are held too (and older bills
-    // raised before holds existed pick one up when edited).
-    reserveInventoryUntil: reserveUntil(),
+    // Drop any existing hold while the lines change, so it can't block the edit.
+    // It is put back below for the new quantities.
+    reserveInventoryUntil: null,
   };
   if (input.customerId?.trim()) patch.purchasingEntity = { customerId: input.customerId.trim() };
   else if (input.email?.trim()) patch.email = input.email.trim();
@@ -777,7 +791,8 @@ export async function updateInvoice(id: string, input: UpdateInvoiceInput): Prom
   if (errs.length) throw new ShopifyError(errs.map((e) => e.message).join("; "));
   const d = res.draftOrderUpdate.draftOrder;
   if (!d) throw new ShopifyError("Failed to update invoice.");
-  return { id: d.id, name: d.name, invoiceUrl: d.invoiceUrl, subtotal: d.subtotalPrice, tax: d.totalTax, total: d.totalPrice, completed: false };
+  const stockHeld = await setStockHold(d.id, true);
+  return { id: d.id, name: d.name, invoiceUrl: d.invoiceUrl, subtotal: d.subtotalPrice, tax: d.totalTax, total: d.totalPrice, completed: false, stockHeld };
 }
 
 // Best-effort: mark a freshly-created order as fully fulfilled. Instant/POS sales

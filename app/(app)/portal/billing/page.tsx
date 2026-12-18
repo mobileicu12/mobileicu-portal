@@ -41,6 +41,7 @@ type BillResult = {
   name: string;
   invoiceUrl: string | null;
   completed: boolean;
+  stockHeld?: boolean;
 };
 
 export default function BillingPage() {
@@ -72,7 +73,7 @@ export default function BillingPage() {
   const [custHits, setCustHits] = useState<{ id: string; name: string; company: string }[]>([]);
   const custDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [custOutstanding, setCustOutstanding] = useState<number | null>(null);
-  const [custIsOnline, setCustIsOnline] = useState(false);
+  const [custIsOnline, setCustIsOnline] = useState<boolean | null>(null); // null = not loaded yet
   const [received, setReceived] = useState("");
   const [payMethod, setPayMethod] = useState("cash");
   // Open (unpaid) invoices for the selected customer — lets you add to a running tab.
@@ -81,13 +82,16 @@ export default function BillingPage() {
 
   // Load the selected customer's account outstanding + whether they're Online/Registered.
   useEffect(() => {
-    if (!customerId) { setCustOutstanding(null); setCustIsOnline(false); setOpenInvoices([]); setAddToInvoiceId(""); return; }
+    setCustOutstanding(null); setCustIsOnline(null); setOpenInvoices([]); setAddToInvoiceId("");
+    if (!customerId) return;
+    let stale = false; // a slow reply for the previous customer must not land on this one
     const numId = customerId.split("/").pop();
     fetch(`/api/customers/${numId}`)
       .then((r) => r.json())
       .then((d) => {
+        if (stale) return;
         const c = d.customer;
-        if (!c) { setCustOutstanding(null); setCustIsOnline(false); setOpenInvoices([]); return; }
+        if (!c) throw new Error(d.error || "not found");
         // Everything charged minus everything received — the same sum the
         // statement and the customer screen use.
         setCustOutstanding(accountTotals(c).outstanding);
@@ -101,7 +105,8 @@ export default function BillingPage() {
         );
         setAddToInvoiceId("");
       })
-      .catch(() => { setCustOutstanding(null); setCustIsOnline(false); setOpenInvoices([]); });
+      .catch(() => { if (!stale) setError("Couldn't load this customer's account. Press 'change' and pick them again."); });
+    return () => { stale = true; };
   }, [customerId]);
 
   // Pre-fill customer from ?customer=<id> (e.g. coming from a customer page).
@@ -340,6 +345,10 @@ export default function BillingPage() {
       setError("Wholesale invoices are for registered customers only — select a customer, or switch to POS for a walk-in sale.");
       return;
     }
+    if (mode === "invoice" && custIsOnline === null) {
+      setError("This customer's account is still loading — wait a moment and try again.");
+      return;
+    }
     if (mode === "invoice" && !custIsOnline) {
       setError("Wholesale is for Online / Registered customers only. Set this customer's segment to 'Online / Registered', or use POS.");
       return;
@@ -412,10 +421,15 @@ export default function BillingPage() {
         const toLedger = (mode === "pos" || payThisBillInFull) ? Math.max(0, recv - total) : recv;
         if (toLedger > 0) {
           const numId = customerId.split("/").pop();
-          await fetch(`/api/customers/${numId}`, {
+          const payRes = await fetch(`/api/customers/${numId}`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ amount: toLedger, method: payMethod, note: `Payment with ${d.invoiceNo || d.name || "sale"}`, date: new Date().toISOString() }),
-          }).catch(() => {});
+          }).catch(() => null);
+          // The bill exists but the money may not: say so, never pass it off as done.
+          if (!payRes?.ok) {
+            const why = payRes ? (await payRes.json().catch(() => null))?.error : "";
+            setError(`Invoice ${d.invoiceNo || d.name} was saved, but the £${toLedger.toFixed(2)} payment may not have been fully recorded${why ? ` (${why})` : ""}. Check the customer's account before entering it again.`);
+          }
         }
         setCustOutstanding((prev) => (prev ?? 0) + total - recv);
       }
@@ -456,6 +470,9 @@ export default function BillingPage() {
             <span>{result.completed ? "✓ Sale completed (paid)" : "Invoice created"} — <strong>{result.invoiceNo || result.name}</strong>.</span>
             {result.invoiceUrl && <a className="underline" href={result.invoiceUrl} target="_blank" rel="noreferrer">Open in Shopify</a>}
           </div>
+          {result.stockHeld === false && (
+            <p className="mt-1 text-amber-700">The invoice is saved, but stock was not reduced — an item may not have enough stock. Check it in Inventory.</p>
+          )}
           <div className="mt-2 flex flex-wrap gap-2">
             <button onClick={openInvoicePdf} disabled={!!resultBusy} className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500 hover:text-neutral-900 disabled:opacity-50">{resultBusy === "pdf" ? "…" : "📄 Invoice PDF"}</button>
             {!result.completed && (
@@ -775,6 +792,8 @@ export default function BillingPage() {
             </div>
           )}
 
+          {/* Repeated here: the banner is at the top, off-screen from this button. */}
+          {error && <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">{error}</p>}
           <button
             onClick={submit}
             disabled={submitting || lines.length === 0}
